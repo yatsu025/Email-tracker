@@ -27,6 +27,7 @@ create table if not exists emails (
   created_at timestamptz not null default now()
 );
 create index if not exists emails_message_id_idx on emails(message_id);
+create index if not exists emails_created_idx on emails(created_at desc);
 
 create table if not exists links (
   id uuid primary key,

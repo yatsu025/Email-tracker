@@ -1,53 +1,41 @@
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import express from "express";
-import { basicAuth } from "./auth.js";
-import { config } from "./config.js";
-import { initDb } from "./db.js";
-import accountsRouter from "./routes/accounts.js";
-import emailsRouter from "./routes/emails.js";
-import trackRouter from "./routes/track.js";
-import { startPoller } from "./services/imap.js";
-import { HttpError } from "./utils.js";
-
-const app = express();
-app.set("trust proxy", true);
-app.disable("x-powered-by");
-
-// Tracking endpoints must stay public so recipients' email apps can reach them.
-app.use(trackRouter);
-
-// Everything else (dashboard + API) needs the dashboard login.
-app.use(basicAuth);
-app.use(express.json({ limit: "1mb" }));
-app.get("/api/health", (req, res) => res.json({ ok: true, publicUrl: config.publicUrl }));
-app.use("/api/accounts", accountsRouter);
-app.use("/api/emails", emailsRouter);
-app.use("/api", (req, res) => res.status(404).json({ error: "Not found." }));
-
-const dist = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../client/dist");
-if (fs.existsSync(dist)) {
-  app.use(express.static(dist));
-  app.get("*", (req, res) => res.sendFile(path.join(dist, "index.html")));
+let config;
+try {
+  ({ config } = await import("./config.js"));
+} catch (err) {
+  if (err.name === "ConfigError") {
+    console.error(`\nConfiguration problem: ${err.message}\n`);
+    process.exit(1);
+  }
+  throw err;
 }
 
-app.use((err, req, res, next) => {
-  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
-  if (err.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid request body." });
-  console.error("[server] unexpected error:", err);
-  res.status(500).json({ error: "Something went wrong on the server." });
-});
+const { createApp } = await import("./app.js");
+const { migrate } = await import("./db/migrate.js");
+const { pool } = await import("./db/pool.js");
+const { startPoller } = await import("./services/imap.js");
+const { log } = await import("./lib/logger.js");
 
 try {
-  await initDb();
+  await migrate();
 } catch (err) {
-  console.error("Could not connect to the database. Check DATABASE_URL and DATABASE_SSL.\n", err.message);
+  console.error(`\nCould not connect to the database: ${err.message}\nCheck DATABASE_URL and DATABASE_SSL in server/.env.\n`);
   process.exit(1);
 }
 
-app.listen(config.port, () => {
-  console.log(`Email Tracker running on http://localhost:${config.port}`);
-  console.log(`Public tracking address: ${config.publicUrl}`);
-  startPoller();
+const server = createApp().listen(config.port, () => {
+  log.info(`Email Tracker running on http://localhost:${config.port}`);
+  log.info(`Public tracking address: ${config.publicUrl}`);
 });
+const stopPoller = startPoller();
+
+async function shutdown(signal) {
+  log.info(`${signal} received, shutting down`);
+  stopPoller();
+  server.close(async () => {
+    await pool.end().catch(() => {});
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
